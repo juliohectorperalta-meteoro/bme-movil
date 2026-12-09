@@ -90,6 +90,22 @@ jobs:
           import com.getcapacitor.PluginMethod;
           import com.getcapacitor.annotation.CapacitorPlugin;
           import java.util.Locale;
+          import android.bluetooth.BluetoothAdapter;
+          import android.bluetooth.BluetoothDevice;
+          import android.bluetooth.BluetoothGatt;
+          import android.bluetooth.BluetoothGattCallback;
+          import android.bluetooth.BluetoothGattCharacteristic;
+          import android.bluetooth.BluetoothGattDescriptor;
+          import android.bluetooth.BluetoothGattService;
+          import android.bluetooth.BluetoothManager;
+          import android.bluetooth.BluetoothProfile;
+          import com.getcapacitor.JSObject;
+          import java.io.ByteArrayOutputStream;
+          import java.nio.charset.StandardCharsets;
+          import java.util.ArrayList;
+          import java.util.UUID;
+          import java.util.regex.Matcher;
+          import java.util.regex.Pattern;
 
           // Alarma hablada por el canal de ALARMAS del teléfono (suena con el volumen de alarmas, como el reloj,
           // aunque el volumen multimedia esté bajo) y notificación destacada de alarmas.
@@ -224,6 +240,286 @@ jobs:
                   }
               }
 
+              // ===== Vigilancia Bluetooth nativa =====
+              // Con la pantalla apagada Android congela la parte web de la app y se pierden las lecturas.
+              // Entonces la app cede la conexión a este código nativo, que sigue recibiendo, guarda la presión de los
+              // últimos minutos y avisa (notificación + vibración + voz) si cae rápido. Al volver, devuelve las lecturas.
+              private static final UUID VIG_NUS = UUID.fromString("6e400001-b5a3-f393-e0a9-e50e24dcca9e");
+              private static final UUID VIG_TX = UUID.fromString("6e400003-b5a3-f393-e0a9-e50e24dcca9e");
+              private static final UUID VIG_CCCD = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb");
+              private static final Pattern VIG_P = Pattern.compile("\\|\\s*P\\s+(-?[0-9.]+)\\s*hPa");
+              private final Object vigLock = new Object();
+              private BluetoothGatt vigGatt = null;
+              private boolean vigDescubierto = false;
+              private final ByteArrayOutputStream vigBytes = new ByteArrayOutputStream();
+              private final ArrayList<String> vigLineas = new ArrayList<>();
+              private final ArrayList<double[]> vigP = new ArrayList<>();
+              private long vigUltAviso = 0;
+              private final Handler vigHandler = new Handler(Looper.getMainLooper());
+
+              private final BluetoothGattCallback vigCb = new BluetoothGattCallback() {
+                  @Override
+                  public void onConnectionStateChange(BluetoothGatt g, int status, int newState) {
+                      if (newState == BluetoothProfile.STATE_CONNECTED) {
+                          vigDescubierto = false;
+                          try {
+                              if (!g.requestMtu(185)) {
+                                  vigDescubrir(g);
+                              }
+                          } catch (Exception e) {
+                              vigDescubrir(g);
+                          }
+                          // si el teléfono no contesta lo del MTU, se sigue igual
+                          final BluetoothGatt gg = g;
+                          vigHandler.postDelayed(() -> vigDescubrir(gg), 2500);
+                      }
+                      // si se corta, con autoConnect el sistema vuelve a conectar solo
+                  }
+
+                  @Override
+                  public void onMtuChanged(BluetoothGatt g, int mtu, int status) {
+                      vigDescubrir(g);
+                  }
+
+                  @Override
+                  public void onServicesDiscovered(BluetoothGatt g, int status) {
+                      try {
+                          BluetoothGattService s = g.getService(VIG_NUS);
+                          if (s == null) {
+                              return;
+                          }
+                          BluetoothGattCharacteristic tx = s.getCharacteristic(VIG_TX);
+                          if (tx == null) {
+                              return;
+                          }
+                          g.setCharacteristicNotification(tx, true);
+                          BluetoothGattDescriptor cccd = tx.getDescriptor(VIG_CCCD);
+                          if (cccd != null) {
+                              cccd.setValue(BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE);
+                              g.writeDescriptor(cccd);
+                          }
+                      } catch (Exception e) {
+                          // se reintenta en la próxima conexión
+                      }
+                  }
+
+                  @Override
+                  public void onCharacteristicChanged(BluetoothGatt g, BluetoothGattCharacteristic c) {
+                      byte[] v = c.getValue();
+                      if (v != null) {
+                          vigDatos(v);
+                      }
+                  }
+
+                  @Override
+                  public void onCharacteristicChanged(BluetoothGatt g, BluetoothGattCharacteristic c, byte[] v) {
+                      if (v != null) {
+                          vigDatos(v);
+                      }
+                  }
+              };
+
+              private void vigDescubrir(BluetoothGatt g) {
+                  if (vigDescubierto || g != vigGatt) {
+                      return;
+                  }
+                  vigDescubierto = true;
+                  try {
+                      g.discoverServices();
+                  } catch (Exception e) {
+                      vigDescubierto = false;
+                  }
+              }
+
+              private void vigDatos(byte[] v) {
+                  synchronized (vigLock) {
+                      vigBytes.write(v, 0, v.length);
+                      byte[] todo = vigBytes.toByteArray();
+                      int ini = 0;
+                      for (int k = 0; k < todo.length; k++) {
+                          if (todo[k] == (byte) 10) {
+                              String l = new String(todo, ini, k - ini, StandardCharsets.UTF_8).trim();
+                              ini = k + 1;
+                              if (!l.isEmpty()) {
+                                  vigLinea(l);
+                              }
+                          }
+                      }
+                      vigBytes.reset();
+                      if (ini < todo.length && todo.length - ini < 2000) {
+                          vigBytes.write(todo, ini, todo.length - ini);
+                      }
+                  }
+              }
+
+              private void vigLinea(String l) {
+                  if (!l.startsWith("[BME280]")) {
+                      return;
+                  }
+                  long ahora = System.currentTimeMillis();
+                  vigLineas.add(l);
+                  while (vigLineas.size() > 400) {
+                      vigLineas.remove(0);
+                  }
+                  // la estación manda su propio aviso de baja rápida: también se toma
+                  if (l.contains("Baja de presi")) {
+                      vigAvisar("🚨 Baja de presión muy rápida", l.replace("[BME280]", "").trim());
+                  }
+                  Matcher m = VIG_P.matcher(l);
+                  if (!m.find()) {
+                      return;
+                  }
+                  double p;
+                  try {
+                      p = Double.parseDouble(m.group(1));
+                  } catch (Exception e) {
+                      return;
+                  }
+                  vigP.add(new double[] {ahora, p});
+                  while (!vigP.isEmpty() && vigP.get(0)[0] < ahora - 20 * 60000L) {
+                      vigP.remove(0);
+                  }
+                  double max5 = p;
+                  double max15 = p;
+                  for (double[] x : vigP) {
+                      if (x[0] >= ahora - 5.6 * 60000) {
+                          max5 = Math.max(max5, x[1]);
+                      }
+                      if (x[0] >= ahora - 15.6 * 60000) {
+                          max15 = Math.max(max15, x[1]);
+                      }
+                  }
+                  double c5 = max5 - p;
+                  double c15 = max15 - p;
+                  if (c5 >= 2.895 || c15 >= 2.895) {
+                      String d = c5 >= 2.895 ? String.format(Locale.US, "-%.1f hPa en 5 min", c5) : String.format(Locale.US, "-%.1f hPa en 15 min", c15);
+                      vigAvisar("🚨 Baja de presión muy rápida", d + ". Puede acercarse una tormenta fuerte o ráfagas: buscar resguardo.");
+                  }
+              }
+
+              private void vigAvisar(String titulo, String texto) {
+                  long ahora = System.currentTimeMillis();
+                  if (ahora - vigUltAviso < 10 * 60000L) {
+                      return;
+                  }
+                  vigUltAviso = ahora;
+                  try {
+                      Context ctx = getContext();
+                      NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+                      Notification.Builder b;
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                          NotificationChannel canal = new NotificationChannel("alarmas", "Alarmas meteorológicas", NotificationManager.IMPORTANCE_HIGH);
+                          canal.enableVibration(true);
+                          canal.setVibrationPattern(new long[] {0, 300, 150, 300});
+                          nm.createNotificationChannel(canal);
+                          b = new Notification.Builder(ctx, "alarmas");
+                      } else {
+                          b = new Notification.Builder(ctx);
+                          b.setPriority(Notification.PRIORITY_HIGH);
+                          b.setDefaults(Notification.DEFAULT_ALL);
+                      }
+                      int icono = ctx.getResources().getIdentifier("ic_estacion", "drawable", ctx.getPackageName());
+                      if (icono == 0) {
+                          icono = android.R.drawable.ic_dialog_alert;
+                      }
+                      Intent abrir = ctx.getPackageManager().getLaunchIntentForPackage(ctx.getPackageName());
+                      PendingIntent alTocar = PendingIntent.getActivity(ctx, 0, abrir, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+                      b.setSmallIcon(icono)
+                          .setContentTitle(titulo)
+                          .setContentText(texto)
+                          .setStyle(new Notification.BigTextStyle().bigText(texto))
+                          .setAutoCancel(true)
+                          .setContentIntent(alTocar);
+                      nm.notify(7003, b.build());
+                  } catch (Exception e) {
+                      // sin notificación: se sigue con la vibración
+                  }
+                  try {
+                      Vibrator v = (Vibrator) getContext().getSystemService(Context.VIBRATOR_SERVICE);
+                      if (v != null && v.hasVibrator()) {
+                          AudioAttributes aa = new AudioAttributes.Builder()
+                              .setUsage(AudioAttributes.USAGE_ALARM)
+                              .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                              .build();
+                          v.vibrate(VibrationEffect.createWaveform(new long[] {0, 500, 200, 500, 200, 500}, -1), aa);
+                      }
+                  } catch (Exception e) {
+                      // sin vibración
+                  }
+                  try {
+                      if (ttsListo && tts != null) {
+                          tts.speak("Atención. Baja de presión muy rápida. Puede acercarse una tormenta.", TextToSpeech.QUEUE_FLUSH, null, "vigilancia");
+                      }
+                  } catch (Exception e) {
+                      // sin voz
+                  }
+              }
+
+              private void vigCerrar() {
+                  BluetoothGatt g = vigGatt;
+                  vigGatt = null;
+                  if (g != null) {
+                      try {
+                          g.disconnect();
+                      } catch (Exception e) {
+                          // ya estaba cerrada
+                      }
+                      try {
+                          g.close();
+                      } catch (Exception e) {
+                          // ya estaba cerrada
+                      }
+                  }
+              }
+
+              // Empieza a recibir por Bluetooth desde aquí. "id" es la dirección de la estación (la misma que usa la app).
+              @PluginMethod
+              public void vigilar(final PluginCall call) {
+                  final String id = call.getString("id");
+                  if (id == null || id.isEmpty()) {
+                      call.reject("Falta la dirección de la estación");
+                      return;
+                  }
+                  try {
+                      vigCerrar();
+                      synchronized (vigLock) {
+                          vigBytes.reset();
+                          vigP.clear();
+                      }
+                      vigDescubierto = false;
+                      // se espera un momento a que la app suelte su conexión: la estación acepta una sola
+                      vigHandler.postDelayed(() -> {
+                          try {
+                              BluetoothManager bm = (BluetoothManager) getContext().getSystemService(Context.BLUETOOTH_SERVICE);
+                              BluetoothAdapter ad = bm.getAdapter();
+                              BluetoothDevice d = ad.getRemoteDevice(id);
+                              vigGatt = d.connectGatt(getContext(), true, vigCb, BluetoothDevice.TRANSPORT_LE);
+                          } catch (Exception e) {
+                              // la app la recupera al volver
+                          }
+                      }, 1200);
+                      call.resolve();
+                  } catch (Exception e) {
+                      call.reject("No se pudo iniciar la vigilancia: " + e.getMessage());
+                  }
+              }
+
+              // Deja de recibir y devuelve las líneas [BME280] que llegaron mientras la pantalla estaba apagada.
+              @PluginMethod
+              public void detenerVigilancia(PluginCall call) {
+                  JSArray arr = new JSArray();
+                  synchronized (vigLock) {
+                      for (String s : vigLineas) {
+                          arr.put(s);
+                      }
+                      vigLineas.clear();
+                  }
+                  vigCerrar();
+                  JSObject r = new JSObject();
+                  r.put("lineas", arr);
+                  call.resolve(r);
+              }
+
               // Abre los ajustes de ubicación del teléfono para encender el GPS
               @PluginMethod
               public void abrirUbicacion(PluginCall call) {
@@ -239,6 +535,7 @@ jobs:
 
               @Override
               protected void handleOnDestroy() {
+                  vigCerrar();
                   if (tts != null) {
                       tts.stop();
                       tts.shutdown();
