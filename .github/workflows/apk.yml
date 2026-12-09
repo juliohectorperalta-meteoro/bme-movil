@@ -50,6 +50,8 @@ jobs:
           fi
 
       - name: Armar el proyecto Capacitor
+        env:
+          RUN_N: ${{ github.run_number }}
         run: |
           mkdir -p build/www
           cp index.html build/www/
@@ -580,7 +582,7 @@ jobs:
           cp $R/mipmap-anydpi-v26/ic_launcher.xml $R/mipmap-anydpi-v26/ic_launcher_round.xml
           echo '<?xml version="1.0" encoding="utf-8"?><resources><color name="ic_launcher_background">#4A301C</color></resources>' > $R/values/ic_launcher_background.xml
           echo "ICONO: archivos de icono generados:"; ls -la $R/drawable-nodpi $R/drawable $R/mipmap-anydpi-v26 2>/dev/null | grep -i "lanzador\|launcher" || true
-          sed -i 's/versionCode 1$/versionCode ${{ github.run_number }}/; s/versionName "1.0"/versionName "1.${{ github.run_number }}"/' android/app/build.gradle
+          sed -i "s/versionCode 1\$/versionCode $RUN_N/; s/versionName \"1.0\"/versionName \"1.$RUN_N\"/" android/app/build.gradle
           npx cap sync android
 
       - name: Compilar
