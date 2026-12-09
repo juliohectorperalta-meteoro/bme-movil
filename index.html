@@ -932,7 +932,7 @@ svg.leaflet-image-layer.leaflet-interactive path {
         <button class="sec" data-ver="mas">📊 Más datos</button>
       </div>
     </div>
-    <div class="estado" style="text-align:center;margin-bottom:10px">Versión de la app: <b>23/11/2026 · 21:00</b> <span id="tipoApp"></span></div>
+    <div class="estado" style="text-align:center;margin-bottom:10px">Versión de la app: <b>9/12/2026 · 11:45</b> <span id="tipoApp"></span></div>
     <div class="card" style="margin-bottom:10px">
       <b>Segundo plano</b>
       <p class="estado" style="margin:6px 0">Sigue recibiendo lecturas y avisa las alarmas con una notificación,
@@ -1083,7 +1083,17 @@ function sinRepetidas(arr) {
   if (historial.length !== antes) guardar("bme_hist", historial);
 })();
 const MAX_HIST_MS = 24 * 3600 * 1000;
-let tsQ = [];   // QNH leído de ThingSpeak: {t, Q}, para completar el mínimo y el máximo
+let tsQ = [];   // QNH y presión leídos de ThingSpeak: {t, Q, P}, para completar el mínimo, el máximo y la tendencia de 3 h
+// Lectura de hace 3 h: del historial en vivo; si ahí faltan datos (el Bluetooth estuvo cortado con la pantalla apagada),
+// de ThingSpeak (una lectura cada 15 min). Devuelve {Q, P} o null.
+function ref3h(l) {
+  const objetivo = l.t - 3 * 3600e3;
+  const h = historial.filter(x => x.t <= objetivo + 10 * 60e3 && x.t >= objetivo - 20 * 60e3).pop();
+  if (h) return h;
+  let mejor = null;
+  for (const x of tsQ) { const d = Math.abs(x.t - objetivo); if (d <= 25 * 60e3 && (!mejor || d < Math.abs(mejor.t - objetivo))) mejor = x; }
+  return mejor;
+}
 // Mínimo y máximo del QNH en las últimas 24 h (historial en vivo + ThingSpeak + lectura actual)
 function extremosQ(l) {
   const desde = l.t - MAX_HIST_MS, v = [];
@@ -1918,8 +1928,8 @@ function mostrarLectura(l) {
   if (!isNaN(l.alt)) mostrarAltura(l.alt);
   if (!isNaN(l.P)) { ultimaP = l.P; if (!$("modalAlt").classList.contains("oculto")) actualizarCalc(); }
   if (!isNaN(l.P) && (l.P < rangoP[0] + 5 || l.P > rangoP[1] - 5)) crearRangoPresion(l.P);
-  const ref3h = historial.filter(x => x.t <= l.t - 3 * 3600e3 + 10 * 60e3 && x.t >= l.t - 3 * 3600e3 - 20 * 60e3);
-  const q3h = ref3h.length ? ref3h[ref3h.length - 1].Q : NaN;
+  const r3 = ref3h(l);
+  const q3h = r3 && isFinite(r3.Q) ? r3.Q : NaN;
   fijarInstrumento("gT", l.T);
   fijarInstrumento("gH", l.H);
   fijarInstrumento("gR", l.R);
@@ -1935,10 +1945,9 @@ function mostrarLectura(l) {
     (isNaN(ex.min) ? "" : " · " + (estiloInst === "vintage" ? "azul" : "azul") + " = mínimo 24 h (" + ex.min.toFixed(1) + ") · " + (estiloInst === "vintage" ? "roja" : "violeta") + " = máximo 24 h (" + ex.max.toFixed(1) + ")");
   $("extT").textContent = !isNaN(l.T) && !isNaN(l.R) ? "Diferencia con el rocío: " + (l.T - l.R).toFixed(1) + " °C" : "";
   // tendencia de presión en 3 h con el historial en vivo
-  const hace3 = historial.filter(x => x.t <= l.t - 3 * 3600e3 + 10 * 60e3 && x.t >= l.t - 3 * 3600e3 - 20 * 60e3);
   const ext = $("extP");
-  if (hace3.length) {
-    const d = l.P - hace3[hace3.length - 1].P;
+  if (r3 && isFinite(r3.P) && isFinite(l.P)) {
+    const d = l.P - r3.P;
     ext.innerHTML = 'en 3 h: <span class="' + (d > 0.5 ? "tend-up" : d < -0.5 ? "tend-down" : "") + '">' +
       (d >= 0 ? "+" : "") + d.toFixed(1) + " hPa</span>";
   } else ext.textContent = "tendencia: faltan 3 h de datos";
@@ -2220,6 +2229,7 @@ async function abrirGATT() {
     if (!conEscuchaTx.has(tx)) { tx.addEventListener("characteristicvaluechanged", ev => recibirBytes(ev.target.value)); conEscuchaTx.add(tx); }
   }
   buffer = "";
+  if (corteDesde) { agregarLog("✅ Bluetooth reconectado tras " + Math.round((Date.now() - corteDesde) / 60000) + " min"); corteDesde = 0; }
   estado("Conectado a " + (dispositivo.name || NOMBRE) + " · llega una lectura por minuto", "on");
   $("btnConectar").textContent = "⏏️ Desconectar";
   if (NATIVO) { iniciarServicio().then(actualizarServicio); }
@@ -2237,7 +2247,9 @@ async function pedirUltima() {
   try { await rxChar.writeValue(new TextEncoder().encode("ultima\n")); } catch (e) {}
 }
 
+let corteDesde = 0;
 async function alDesconectar() {
+  if (!corteDesde && !manualOff) { corteDesde = Date.now(); agregarLog("🔌 Bluetooth cortado" + (document.visibilityState === "hidden" ? " (con la pantalla apagada o en otra app)" : "")); }
   rxChar = null;
   colectandoPron = false;
   colectandoAlerta = false;
@@ -2313,6 +2325,7 @@ async function autoConectar() {
 // Al volver a la app (estaba en segundo plano) reconecta si se había cortado
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState !== "visible") return;
+  if (cfg && cfg.canal && (!tsQ.length || Date.now() - tsQ[tsQ.length - 1].t > 20 * 60e3)) cargarThingSpeak();   // referencia de 3 h por si faltan lecturas
   if (dispositivo && dispositivo.gatt.connected) pedirHistorial();   // completar lo que se perdió dormida
   else if (!manualOff && !reconectando) reconectarRecordado();
 });
@@ -2335,7 +2348,7 @@ function calcularAlarmasMovil(l) {
   const a = [];
   const buscar = (min, tolAntes, tolDespues) =>
     historial.filter(x => x.t <= l.t - min * 60e3 + tolDespues * 60e3 && x.t >= l.t - min * 60e3 - tolAntes * 60e3).pop();
-  const h3 = buscar(180, 20, 10), h1 = buscar(60, 10, 5), m30 = buscar(30, 10, 5);
+  const h3 = ref3h(l), h1 = buscar(60, 10, 5), m30 = buscar(30, 10, 5);
   // Baja muy rápida: más de 3 hPa en 5 o en 15 minutos (presión de estación, no depende de la altura cargada)
   // Se compara contra la presión más alta de los últimos 5 y 15 minutos (así una baja pareja, de 1 hPa cada 5 min, también cuenta)
   const maxP = min => { const v = historial.filter(x => x.t >= l.t - (min + 0.6) * 60e3 && x.t <= l.t && !isNaN(x.P)).map(x => x.P); return v.length ? Math.max(...v) : NaN; };
@@ -3016,7 +3029,7 @@ async function cargarThingSpeak() {
       H: parseFloat(x.field4), R: parseFloat(x.field5)
     })).filter(x => !isNaN(x.t));
     dibujarSerie($("graficosTS"), datos);
-    tsQ = datos.filter(x => isFinite(x.Q)).map(x => ({ t: x.t, Q: x.Q }));
+    tsQ = datos.filter(x => isFinite(x.Q)).map(x => ({ t: x.t, Q: x.Q, P: x.P }));
     pintarExtremos();
     const nombre = j.channel && j.channel.name ? j.channel.name + " · " : "";
     $("estadoTS").textContent = datos.length
