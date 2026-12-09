@@ -932,7 +932,7 @@ svg.leaflet-image-layer.leaflet-interactive path {
         <button class="sec" data-ver="mas">📊 Más datos</button>
       </div>
     </div>
-    <div class="estado" style="text-align:center;margin-bottom:10px">Versión de la app: <b>9/12/2026 · 18:50</b> <span id="tipoApp"></span></div>
+    <div class="estado" style="text-align:center;margin-bottom:10px">Versión de la app: <b>9/12/2026 · 21:30</b> <span id="tipoApp"></span></div>
     <div class="card" style="margin-bottom:10px">
       <b>Segundo plano</b>
       <p class="estado" style="margin:6px 0">Sigue recibiendo lecturas y avisa las alarmas con una notificación,
@@ -2249,6 +2249,39 @@ async function pedirUltima() {
 }
 
 let corteDesde = 0, ultimoRx = 0, ultimoLatido = Date.now();
+// ===== Traspaso al código nativo con la pantalla apagada =====
+// Android congela la parte web con la pantalla apagada. Antes de eso, la app suelta el Bluetooth y lo toma el código
+// nativo (que sigue vivo): guarda las lecturas, vigila la presión y avisa si cae rápido. Al volver, devuelve todo.
+let cedido = false;
+async function cederANativo() {
+  const nat = alarmaNativa();
+  if (!NATIVO || !nat || !nat.vigilar || !idNativo || cedido || manualOff || !rxChar || !BLE) return;
+  cedido = true;
+  try {
+    await BLE.disconnect({ deviceId: idNativo }).catch(() => {});
+    rxChar = null;
+    if (dispositivo && dispositivo.gatt) dispositivo.gatt.connected = false;
+    await nat.vigilar({ id: idNativo });
+    agregarLog("🛰️ Vigilancia nativa activa: sigue recibiendo y avisa si la presión cae rápido");
+  } catch (e) {
+    cedido = false;
+    agregarLog("Vigilancia nativa: " + (e && e.message ? e.message : e));
+    if (!manualOff) reconectarRecordado();
+  }
+}
+async function retomarDeNativo() {
+  if (!cedido) return;
+  const nat = alarmaNativa();
+  let n = 0;
+  try {
+    const r = await nat.detenerVigilancia();
+    for (const l of ((r && r.lineas) || [])) { try { procesarLinea(l); n++; } catch (e) {} }
+  } catch (e) { agregarLog("Vigilancia nativa: " + (e && e.message ? e.message : e)); }
+  cedido = false;
+  agregarLog("🛰️ Vigilancia nativa terminada: " + n + " lecturas recuperadas");
+  await new Promise(r => setTimeout(r, 1200));     // la estación acepta una sola conexión: se espera a que la suelte el código nativo
+  if (!manualOff && !reconectando) conectarNativo();
+}
 // Diagnóstico de segundo plano: un latido por minuto. Si al volver faltan muchos, el sistema congeló la parte web de la app.
 setInterval(() => { ultimoLatido = Date.now(); }, 60e3);
 const hace = ms => { const m = Math.round(ms / 60000); return m < 1 ? "menos de 1 min" : m + " min"; };
@@ -2256,6 +2289,7 @@ document.addEventListener("visibilitychange", () => {
   const btOk = dispositivo && dispositivo.gatt && dispositivo.gatt.connected;
   if (document.visibilityState === "hidden") {
     agregarLog("🌙 Pantalla apagada o app en segundo plano · Bluetooth " + (btOk ? "conectado" : "desconectado") + " · última lectura " + (ultimoRx ? "hace " + hace(Date.now() - ultimoRx) : "ninguna aún"));
+    cederANativo();
   } else {
     const congelada = Date.now() - ultimoLatido;
     agregarLog("☀️ App en primer plano · Bluetooth " + (btOk ? "conectado" : "desconectado") + " · última lectura " + (ultimoRx ? "hace " + hace(Date.now() - ultimoRx) : "ninguna aún") +
@@ -2264,6 +2298,7 @@ document.addEventListener("visibilitychange", () => {
   }
 });
 async function alDesconectar() {
+  if (cedido) { rxChar = null; return; }     // la conexión la tiene el código nativo
   if (!corteDesde && !manualOff) { corteDesde = Date.now(); agregarLog("🔌 Bluetooth cortado" + (document.visibilityState === "hidden" ? " (con la pantalla apagada o en otra app)" : "")); }
   rxChar = null;
   colectandoPron = false;
@@ -2340,6 +2375,7 @@ async function autoConectar() {
 // Al volver a la app (estaba en segundo plano) reconecta si se había cortado
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState !== "visible") return;
+  if (cedido) { retomarDeNativo(); return; }
   if (cfg && cfg.canal && (!tsQ.length || Date.now() - tsQ[tsQ.length - 1].t > 20 * 60e3)) cargarThingSpeak();   // referencia de 3 h por si faltan lecturas
   if (dispositivo && dispositivo.gatt.connected) pedirHistorial();   // completar lo que se perdió dormida
   else if (!manualOff && !reconectando) reconectarRecordado();
