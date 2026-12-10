@@ -400,11 +400,17 @@ jobs:
               }
 
               private void vigAvisar(String titulo, String texto) {
+                  vigAvisar(titulo, texto, "Atención. Baja de presión muy rápida. Puede acercarse una tormenta.", false);
+              }
+
+              private void vigAvisar(String titulo, String texto, String frase, boolean prueba) {
                   long ahora = System.currentTimeMillis();
-                  if (ahora - vigUltAviso < 10 * 60000L) {
+                  if (!prueba && ahora - vigUltAviso < 10 * 60000L) {
                       return;
                   }
-                  vigUltAviso = ahora;
+                  if (!prueba) {
+                      vigUltAviso = ahora;
+                  }
                   try {
                       Context ctx = getContext();
                       NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
@@ -450,7 +456,7 @@ jobs:
                   }
                   try {
                       if (ttsListo && tts != null) {
-                          tts.speak("Atención. Baja de presión muy rápida. Puede acercarse una tormenta.", TextToSpeech.QUEUE_FLUSH, null, "vigilancia");
+                          tts.speak(frase, TextToSpeech.QUEUE_FLUSH, null, "vigilancia");
                       }
                   } catch (Exception e) {
                       // sin voz
@@ -520,6 +526,14 @@ jobs:
                   JSObject r = new JSObject();
                   r.put("lineas", arr);
                   call.resolve(r);
+              }
+
+              // Prueba: dispara el aviso nativo pasados unos segundos (para probarlo con la pantalla apagada)
+              @PluginMethod
+              public void probarAvisoNativo(PluginCall call) {
+                  int demora = Math.max(1, Math.min(120, call.getInt("demora", 15)));
+                  vigHandler.postDelayed(() -> vigAvisar("🚨 PRUEBA: baja de presión muy rápida", "Esto es una prueba del aviso nativo: si lo ves y lo sentís con la pantalla apagada, funciona.", "Prueba del aviso nativo. Baja de presión muy rápida.", true), demora * 1000L);
+                  call.resolve();
               }
 
               // Abre los ajustes de ubicación del teléfono para encender el GPS
