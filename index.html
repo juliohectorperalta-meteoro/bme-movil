@@ -932,7 +932,7 @@ svg.leaflet-image-layer.leaflet-interactive path {
         <button class="sec" data-ver="mas">📊 Más datos</button>
       </div>
     </div>
-    <div class="estado" style="text-align:center;margin-bottom:10px">Versión de la app: <b>9/12/2026 · 21:30</b> <span id="tipoApp"></span></div>
+    <div class="estado" style="text-align:center;margin-bottom:10px">Versión de la app: <b>9/12/2026 · 22:00</b> <span id="tipoApp"></span></div>
     <div class="card" style="margin-bottom:10px">
       <b>Segundo plano</b>
       <p class="estado" style="margin:6px 0">Sigue recibiendo lecturas y avisa las alarmas con una notificación,
@@ -940,7 +940,8 @@ svg.leaflet-image-layer.leaflet-interactive path {
       <div class="row"><button class="sec" id="btnFondo">🌙 Activar segundo plano</button>
         <button class="sec" id="btnProbarVoz">🔊 Probar aviso de 5 min</button>
         <button class="sec" id="btnProbarVoz15">🔊 Probar aviso de 15 min</button>
-        <button class="sec" id="btnProbarVib">📳 Probar vibración</button></div>
+        <button class="sec" id="btnProbarVib">📳 Probar vibración</button>
+        <button class="sec" id="btnProbarNat">🛰️ Probar aviso nativo</button></div>
       <div class="estado" id="estadoFondo"></div>
     </div>
     <div class="card" style="margin-bottom:10px">
@@ -2272,13 +2273,17 @@ async function cederANativo() {
 async function retomarDeNativo() {
   if (!cedido) return;
   const nat = alarmaNativa();
-  let n = 0;
+  let n = 0, falla = "";
+  agregarLog("🛰️ Volviendo: pidiendo al código nativo las lecturas guardadas…");
   try {
-    const r = await nat.detenerVigilancia();
+    const r = await conLimite(nat.detenerVigilancia(), 10000, "el código nativo no contestó");
     for (const l of ((r && r.lineas) || [])) { try { procesarLinea(l); n++; } catch (e) {} }
-  } catch (e) { agregarLog("Vigilancia nativa: " + (e && e.message ? e.message : e)); }
+  } catch (e) { falla = e && e.message ? e.message : String(e); agregarLog("Vigilancia nativa: " + falla); }
   cedido = false;
   agregarLog("🛰️ Vigilancia nativa terminada: " + n + " lecturas recuperadas");
+  const resumen = "🛰️ Última vigilancia nativa: " + new Date().toLocaleTimeString("es-AR", { hour: "2-digit", minute: "2-digit", hour12: false }) +
+    " · " + n + " lecturas recuperadas" + (falla ? " · error: " + falla : "");
+  setTimeout(() => { const e = $("estadoFondo"); if (e) e.textContent = resumen; }, 3000);
   await new Promise(r => setTimeout(r, 1200));     // la estación acepta una sola conexión: se espera a que la suelte el código nativo
   if (!manualOff && !reconectando) conectarNativo();
 }
@@ -3175,6 +3180,14 @@ function avisoHablado(frase) {
   }, espera);
 }
 $("btnProbarVoz").addEventListener("click", () => avisoHablado("Presión baja rápidamente, más de 3 hectopascales en 5 minutos"));
+$("btnProbarNat").addEventListener("click", async () => {
+  const nat = alarmaNativa();
+  if (!nat || !nat.probarAvisoNativo) { $("estadoFondo").textContent = "Esta prueba solo existe en la app Android (con el APK nuevo)."; return; }
+  try {
+    await nat.probarAvisoNativo({ demora: 20 });
+    $("estadoFondo").textContent = "🛰️ Apagá la pantalla ahora: en 20 segundos tiene que sonar, vibrar y hablar el aviso nativo.";
+  } catch (e) { $("estadoFondo").textContent = "No se pudo programar la prueba: " + (e && e.message ? e.message : e); }
+});
 $("btnProbarVib").addEventListener("click", () => {
   vibrarAlarma([500, 200, 500, 200, 500]);
   const nat = alarmaNativa();
