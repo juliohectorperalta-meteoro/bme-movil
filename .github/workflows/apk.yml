@@ -139,6 +139,7 @@ jobs:
 
               @PluginMethod
               public void hablar(final PluginCall call) {
+                  subirVolumenAlarma();
                   final String texto = call.getString("texto", "");
                   final int repeticiones = Math.max(1, Math.min(5, call.getInt("repeticiones", 2)));
                   final Handler principal = new Handler(Looper.getMainLooper());
@@ -454,12 +455,58 @@ jobs:
                   } catch (Exception e) {
                       // sin vibración
                   }
+                  subirVolumenAlarma();
                   try {
-                      if (ttsListo && tts != null) {
-                          tts.speak(frase, TextToSpeech.QUEUE_FLUSH, null, "vigilancia");
+                      final ToneGenerator tono = new ToneGenerator(AudioManager.STREAM_ALARM, 100);
+                      tono.startTone(ToneGenerator.TONE_CDMA_EMERGENCY_RINGBACK, 1500);
+                      vigHandler.postDelayed(tono::release, 1900);
+                  } catch (Exception e) {
+                      // sin tono: se sigue con la voz
+                  }
+                  final String fraseFinal = frase;
+                  vigHandler.postDelayed(() -> {
+                      try {
+                          if (ttsListo && tts != null) {
+                              tts.speak(fraseFinal, TextToSpeech.QUEUE_FLUSH, null, "vigilancia1");
+                              tts.playSilentUtterance(700, TextToSpeech.QUEUE_ADD, "vigilanciaPausa");
+                              tts.speak(fraseFinal, TextToSpeech.QUEUE_ADD, null, "vigilancia2");
+                          }
+                      } catch (Exception e) {
+                          // sin voz
+                      }
+                  }, 1700);
+              }
+
+              // El aviso tiene que oírse aunque el volumen de alarmas esté bajo: se sube al máximo y se restituye al terminar
+              private int volAlarmaAntes = -1;
+              private final Runnable restaurarVolAlarma = () -> {
+                  try {
+                      if (volAlarmaAntes >= 0) {
+                          AudioManager am = (AudioManager) getContext().getSystemService(Context.AUDIO_SERVICE);
+                          if (am != null) {
+                              am.setStreamVolume(AudioManager.STREAM_ALARM, volAlarmaAntes, 0);
+                          }
                       }
                   } catch (Exception e) {
-                      // sin voz
+                      // no se pudo restituir
+                  }
+                  volAlarmaAntes = -1;
+              };
+
+              private void subirVolumenAlarma() {
+                  try {
+                      AudioManager am = (AudioManager) getContext().getSystemService(Context.AUDIO_SERVICE);
+                      if (am == null) {
+                          return;
+                      }
+                      if (volAlarmaAntes < 0) {
+                          volAlarmaAntes = am.getStreamVolume(AudioManager.STREAM_ALARM);
+                      }
+                      am.setStreamVolume(AudioManager.STREAM_ALARM, am.getStreamMaxVolume(AudioManager.STREAM_ALARM), 0);
+                      vigHandler.removeCallbacks(restaurarVolAlarma);
+                      vigHandler.postDelayed(restaurarVolAlarma, 25000);
+                  } catch (Exception e) {
+                      // si el teléfono no deja cambiarlo, suena con el volumen que tenga
                   }
               }
 
